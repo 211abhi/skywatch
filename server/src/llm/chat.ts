@@ -1,11 +1,11 @@
 import { z } from 'zod';
 import { query } from '../db.js';
-import { getLlm, getPipelineSettings } from '../settings.js';
+import { getPipelineSettings } from '../settings.js';
 import { askWithTools, checkModel, defineTool } from './client.js';
 import { BLOCKED_REPLY, screenAnswer, screenQuestion } from './guard.js';
 import { eventImages } from './media.js';
 import { CHAT_PROMPT } from './prompts.js';
-import { guardModel, type Llm } from './providers.js';
+import { guardModel, PROVIDERS, type Llm } from './providers.js';
 import { eventFacts } from './summarize.js';
 
 const HISTORY_MESSAGES = 20;
@@ -14,7 +14,7 @@ const MAX_ANSWER_MS = 5 * 60_000;
 
 export class NoKeyError extends Error {
   constructor() {
-    super('No LLM API key is configured. Add one in Settings.');
+    super('This server has no LLM key. Enter your own API key and model first.');
   }
 }
 
@@ -25,7 +25,7 @@ const label = z.string().optional().describe('Detector class in lower case, e.g.
 const eventId = z.uuid().describe('Event id returned by another tool');
 
 /** Read-only tools. All SQL is fixed; the model supplies parameters only. */
-function chatTools(known: Set<string>, vision: boolean, onStep: (text: string) => void) {
+function chatTools(known: Set<string>, vision: boolean, defaultRows: number, onStep: (text: string) => void) {
   const json = (rows: unknown) => JSON.stringify(rows);
   const tools = [
     defineTool({
@@ -37,7 +37,7 @@ function chatTools(known: Set<string>, vision: boolean, onStep: (text: string) =
         source: z.string().optional().describe('Part of the source name'),
         text: z.string().optional().describe('Word or phrase to find in the summary'),
         alerts_only: z.boolean().optional(),
-        limit: z.number().int().min(1).max(50).optional().describe('Default 20'),
+        limit: z.number().int().min(1).max(50).optional().describe(`Default ${defaultRows}`),
       }),
       run: async (i) => {
         onStep('Searching events');
@@ -54,7 +54,7 @@ function chatTools(known: Set<string>, vision: boolean, onStep: (text: string) =
              AND ($5::text IS NULL OR position(lower($5) in lower(concat_ws(' ', m.title, m.summary, m.observations::text))) > 0)
              AND (NOT $6::boolean OR EXISTS (SELECT 1 FROM alerts a WHERE a.event_id = e.id))
            ORDER BY e.started_at DESC LIMIT $7`,
-          [i.from ?? null, i.to ?? null, i.label ?? null, i.source ?? null, i.text ?? null, i.alerts_only ?? false, i.limit ?? 20],
+          [i.from ?? null, i.to ?? null, i.label ?? null, i.source ?? null, i.text ?? null, i.alerts_only ?? false, i.limit ?? defaultRows],
         );
         for (const r of rows) known.add(r.id);
         return json({ total: rows[0]?.total ?? 0, events: rows.map(({ total: _, ...r }) => r) });
@@ -165,8 +165,7 @@ async function save(sessionId: string, role: string, content: string, guard: str
 const setGuard = (id: number, guard: string) => query('UPDATE chat_messages SET guard=$2 WHERE id=$1', [id, guard]);
 
 /** Saves the question at once, so it is still there if the user leaves or something fails. */
-export async function answerQuestion(sessionId: string, question: string, onStep: (text: string) => void): Promise<ChatAnswer> {
-  const llm = await getLlm();
+export async function answerQuestion(llm: Llm | null, sessionId: string, question: string, onStep: (text: string) => void): Promise<ChatAnswer> {
   if (!llm) throw new NoKeyError();
   const questionId = await save(sessionId, 'user', question, 'pending');
   try {
@@ -216,7 +215,7 @@ async function answer(
       ...history.map(({ role, content }) => ({ role, content })),
       { role: 'user', content: `<context>${context}</context>\n\n${question}` },
     ],
-    tools: chatTools(known, vision, onStep),
+    tools: chatTools(known, vision, PROVIDERS[llm.provider].smallRequests ? 8 : 20, onStep),
     maxSteps: MAX_STEPS,
     maxTokens: 16000,
     signal: AbortSignal.timeout(MAX_ANSWER_MS),

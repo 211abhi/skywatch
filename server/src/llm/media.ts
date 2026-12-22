@@ -62,6 +62,35 @@ async function closeUp(jpeg: Buffer, t: Track): Promise<Buffer> {
     .toBuffer();
 }
 
+/** Joins labeled pictures into at most two, the stills and the close-ups, for models that take few pictures per request. */
+export async function contactSheets(blocks: Block[]): Promise<Block[]> {
+  const pictures: { label: string; jpeg: Buffer }[] = [];
+  const rest: Block[] = [];
+  blocks.forEach((b, i) => {
+    const next = blocks[i + 1];
+    if (b.type === 'image') return;
+    if (next?.type === 'image') pictures.push({ label: b.text, jpeg: next.jpeg });
+    else rest.push(b);
+  });
+  const isCloseUp = (p: { label: string }) => p.label.startsWith('Close-up');
+  const sheets = [pictures.filter((p) => !isCloseUp(p)), pictures.filter(isCloseUp)].filter((s) => s.length);
+  const joined = sheets.map(async (sheet): Promise<Block[]> => {
+    if (sheet.length === 1) return [{ type: 'text', text: sheet[0]!.label }, { type: 'image', jpeg: sheet[0]!.jpeg }];
+    const cols = Math.ceil(Math.sqrt(sheet.length));
+    const [width, height] = [2048 / cols, Math.round(1152 / cols)].map(Math.floor) as [number, number];
+    const cells = await Promise.all(sheet.map(async ({ jpeg }, i) => ({
+      input: await sharp(jpeg).resize(width - 8, height - 8, { fit: 'contain', background: '#000' }).toBuffer(),
+      left: (i % cols) * width + 4,
+      top: Math.floor(i / cols) * height + 4,
+    })));
+    const jpeg = await sharp({ create: { width: width * cols, height: height * Math.ceil(sheet.length / cols), channels: 3, background: '#fff' } })
+      .composite(cells).jpeg({ quality: 85 }).toBuffer();
+    const list = sheet.map((p, i) => `${i + 1}. ${p.label}`).join('\n');
+    return [{ type: 'text', text: `One picture with ${sheet.length} separate images, left to right, then top to bottom:\n${list}` }, { type: 'image', jpeg }];
+  });
+  return [...(await Promise.all(joined)).flat(), ...rest];
+}
+
 /**
  * Labeled stills of an event, ready to send: frames that raised alerts, frames that show the moving objects best,
  * more from the time they were in view, and enlarged close-ups of those objects.

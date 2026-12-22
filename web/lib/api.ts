@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 
 export const API = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:4000';
 
@@ -37,11 +37,10 @@ export interface RuleBody {
   time_from: string | null; time_to: string | null; min_stay_s: number;
 }
 export interface Rule extends RuleBody { id: string }
-export interface LlmProvider {
-  id: string; name: string; models: string[]; source: 'env' | 'webapp' | 'none'; keyHint: string | null;
-  envKeyAvailable: boolean; guardModel: string;
-}
-export interface LlmStatus { provider: string; model: string | null; ready: boolean; providers: LlmProvider[] }
+export interface LlmProvider { id: string; name: string; models: string[]; guardModel: string }
+/** ready, model and name describe the server's own key, which everyone without a key shares. */
+export interface LlmStatus { ready: boolean; model: string | null; name: string | null; providers: LlmProvider[] }
+export interface OwnLlm { provider: string; name: string; model: string; key: string }
 export interface PipelineSettings {
   beforeS: number; afterS: number; sensitivity: number; timezone: string; triggerFrames: number; maxClipS: number;
   fps: number; frameWidth: number; minScore: number;
@@ -81,15 +80,65 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return data as T;
 }
 
-const withBody = (method: string) => <T>(path: string, body?: unknown) =>
+const withBody = (method: string) => <T>(path: string, body?: unknown, headers?: Record<string, string>) =>
   request<T>(path, {
     method,
-    ...(body !== undefined && { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
+    headers: { ...headers, ...(body !== undefined && { 'content-type': 'application/json' }) },
+    ...(body !== undefined && { body: JSON.stringify(body) }),
   });
+
+// ---------- the visitor's own LLM key, which stays in this browser ----------
+const OWN_LLM = 'skywatch.llm';
+const ownChanged = new Set<() => void>();
+let unsaved: string | null = null; // used when the browser does not allow storage
+
+function readOwn(): string | null {
+  try {
+    return localStorage.getItem(OWN_LLM) ?? unsaved;
+  } catch {
+    return unsaved;
+  }
+}
+const parseOwn = (text: string | null): OwnLlm | null => {
+  try {
+    return text ? (JSON.parse(text) as OwnLlm) : null;
+  } catch {
+    return null;
+  }
+};
+export function saveOwnLlm(own: OwnLlm | null): void {
+  unsaved = own && JSON.stringify(own);
+  try {
+    if (unsaved) localStorage.setItem(OWN_LLM, unsaved);
+    else localStorage.removeItem(OWN_LLM);
+  } catch {}
+  ownChanged.forEach((f) => f());
+}
+export function useOwnLlm(): OwnLlm | null {
+  const text = useSyncExternalStore(
+    (changed) => {
+      ownChanged.add(changed);
+      window.addEventListener('storage', changed);
+      return () => {
+        ownChanged.delete(changed);
+        window.removeEventListener('storage', changed);
+      };
+    },
+    readOwn,
+    () => null,
+  );
+  return useMemo(() => parseOwn(text), [text]);
+}
+/** Only for requests that ask an LLM something. */
+export function llmHeaders(): Record<string, string> {
+  const own = parseOwn(readOwn());
+  return own ? { 'x-llm-provider': own.provider, 'x-llm-model': own.model, 'x-llm-key': own.key } : {};
+}
 
 export const get = <T>(path: string) => request<T>(path);
 export const post = withBody('POST');
 export const put = withBody('PUT');
+export const summarize = (eventId: string) => post(`/events/${eventId}/summarize`, undefined, llmHeaders());
 export const del = (path: string) => request<unknown>(path, { method: 'DELETE' });
 
 class HttpFailure extends Error {

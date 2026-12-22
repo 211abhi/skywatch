@@ -5,7 +5,8 @@ import {
 } from 'ai';
 import sharp from 'sharp';
 import { z } from 'zod';
-import { languageModel, PROVIDER_OPTIONS, type Llm } from './providers.js';
+import { contactSheets } from './media.js';
+import { languageModel, providerOptions, PROVIDERS, reasoningEffort, type Llm } from './providers.js';
 
 export type Block = { type: 'text'; text: string } | { type: 'image'; jpeg: Buffer };
 
@@ -48,10 +49,13 @@ const toClaude = (blocks: Block[]) =>
 const toParts = (blocks: Block[]) =>
   blocks.map((b) => (b.type === 'text' ? b : ({ type: 'file', mediaType: 'image/jpeg', data: b.jpeg } as const)));
 
+const small = (llm: Llm) => PROVIDERS[llm.provider].smallRequests;
+const fit = async (llm: Llm, blocks: Block[]) => (small(llm) ? contactSheets(blocks) : blocks);
+
 const common = (llm: Llm, signal?: AbortSignal) => ({
   model: languageModel(llm),
-  providerOptions: PROVIDER_OPTIONS,
-  maxRetries: 2,
+  providerOptions: providerOptions(llm),
+  maxRetries: small(llm) ? 4 : 2, // waits as long as the provider asks for
   timeout: TIMEOUT_MS,
   ...(signal && { abortSignal: signal }),
 });
@@ -76,18 +80,18 @@ export async function askForObject<T>(
     return { value: res.parsed_output as T, model: res.model };
   }
 
-  // Plain OpenAI-compatible servers are only asked for "some JSON", so the shape has to be in the prompt.
-  const system = llm.provider === 'custom'
+  // Groq and plain OpenAI-compatible servers are only asked for "some JSON", so the shape has to be in the prompt.
+  const system = ['custom', 'groq'].includes(llm.provider)
     ? `${o.system}\n\nAnswer with one JSON object that matches this JSON schema: ${JSON.stringify(z.toJSONSchema(o.schema))}`
     : o.system;
   try {
     const res = await generateText({
       ...common(llm),
       instructions: system,
-      messages: [{ role: 'user', content: typeof o.content === 'string' ? o.content : toParts(o.content) }],
+      messages: [{ role: 'user', content: typeof o.content === 'string' ? o.content : toParts(await fit(llm, o.content)) }],
       output: Output.object({ schema: o.schema }),
-      reasoning: o.effort,
-      maxOutputTokens: o.maxTokens,
+      reasoning: reasoningEffort(llm, o.effort),
+      maxOutputTokens: Math.min(o.maxTokens, small(llm) ?? Infinity),
     });
     if (res.finishReason === 'content-filter') throw new Declined('The model declined this request');
     return { value: res.output as T, model: llm.model };
@@ -141,7 +145,7 @@ export async function askWithTools(
     execute: async (input) => {
       const out = await t.run(input);
       if (typeof out === 'string') return out;
-      pictures.push(...out);
+      pictures.push(...(await fit(llm, out)));
       return 'The frames are in the next message.';
     },
   })]));
@@ -152,10 +156,12 @@ export async function askWithTools(
     messages: o.messages satisfies ModelMessage[],
     tools,
     stopWhen: isStepCount(o.maxSteps),
-    reasoning: 'medium',
-    maxOutputTokens: o.maxTokens,
-    prepareStep: ({ messages }) => {
+    reasoning: reasoningEffort(llm, 'medium'),
+    maxOutputTokens: Math.min(o.maxTokens, small(llm) ?? Infinity),
+    prepareStep: ({ messages: all }) => {
       if (!pictures.length) return undefined;
+      // Where few pictures fit into a request, new ones replace those seen before.
+      const messages = small(llm) ? all.filter((m) => m.role !== 'user' || !Array.isArray(m.content) || m.content.every((p) => p.type === 'text')) : all;
       const content = toParts([{ type: 'text', text: 'Frames returned by view_event_frames:' }, ...pictures]);
       pictures = [];
       return { messages: [...messages, { role: 'user' as const, content }] };
@@ -237,6 +243,7 @@ export function describeError(err: unknown): string {
   if (status === 402) return 'The LLM account has no credit left.';
   if (status === 403) return 'This API key is not allowed to use the selected model.';
   if (status === 404) return 'The selected model is not available to this API key.';
-  if (status === 429) return 'The LLM is rate limited, or its quota is used up. Try again shortly.';
+  if (status === 413) return 'This is more than the LLM account allows in one request. Ask about a shorter period, or use another key or model.';
+  if (status === 429) return 'The LLM is rate limited, or its quota is used up. Try again shortly, or use your own key.';
   return status ? `The LLM returned an error (${status}).` : 'The LLM request failed.';
 }

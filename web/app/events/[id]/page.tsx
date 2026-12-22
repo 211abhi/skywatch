@@ -3,7 +3,7 @@
 import Link from 'next/link';
 import { useParams } from 'next/navigation';
 import { useEffect, useState } from 'react';
-import { duration, formatTime, frameUrl, place, post, videoDetails, useLoad, usePush, type EventDetail, type Settings } from '@/lib/api';
+import { duration, formatTime, frameUrl, place, summarize, videoDetails, useLoad, useOwnLlm, usePush, type EventDetail, type Settings } from '@/lib/api';
 
 const CLOSED: Record<string, string> = {
   quiet: 'the view went quiet', max_length: 'it reached the longest length set in Settings', source_ended: 'the source ended or was stopped',
@@ -13,6 +13,7 @@ export default function EventPage() {
   const { id } = useParams<{ id: string }>();
   const { data: event, error, reload } = useLoad<EventDetail>(`/events/${id}`);
   const settings = useLoad<Settings>('/settings');
+  const own = useOwnLlm();
   usePush((p) => {
     if ((p.type === 'event' && p.data.eventId === id) || (p.type === 'alert' && p.data.event_id === id)) void reload();
   });
@@ -42,10 +43,10 @@ export default function EventPage() {
                 <p>{event.summary}</p>
                 {!!event.observations?.length && <ul style={{ paddingLeft: 18, margin: '10px 0' }}>{event.observations.map((o, i) => <li key={i}>{o}</li>)}</ul>}
                 <p className="small muted">Written by {event.model}. Check it against the frames.</p>
-                <Rewrite event={event} model={settings.data?.llm.ready ? settings.data.llm.model : null} onStarted={reload} />
+                <Rewrite event={event} model={own?.model ?? settings.data?.llm.model ?? null} onStarted={reload} />
               </>
             ) : (
-              <SummaryState event={event} hasKey={settings.data?.llm.ready !== false} onStarted={reload} />
+              <SummaryState event={event} shared={settings.data?.llm.ready !== false} own={!!own} onStarted={reload} />
             )}
           </section>
           <section className="sheet">
@@ -70,7 +71,7 @@ function Rewrite({ event, model, onStarted }: { event: EventDetail; model: strin
   const [error, setError] = useState('');
   if (event.job_status === 'queued' || event.job_status === 'running') return <p className="small muted" role="status">Writing it again… {event.job_error}</p>;
   if (!model) return null;
-  const start = () => post(`/events/${event.id}/summarize`).then(onStarted, (err: Error) => setError(err.message));
+  const start = () => summarize(event.id).then(onStarted, (err: Error) => setError(err.message));
   return (
     <>
       <button className="quiet" onClick={start}>Write again with {model}</button>
@@ -80,17 +81,18 @@ function Rewrite({ event, model, onStarted }: { event: EventDetail; model: strin
   );
 }
 
-function SummaryState({ event, hasKey, onStarted }: { event: EventDetail; hasKey: boolean; onStarted: () => void }) {
+function SummaryState({ event, shared, own, onStarted }: { event: EventDetail; shared: boolean; own: boolean; onStarted: () => void }) {
   const [error, setError] = useState('');
   const write = (text: string) => (
-    <button className="quiet" onClick={() => post(`/events/${event.id}/summarize`).then(onStarted, (err: Error) => setError(err.message))}>{text}</button>
+    <button className="quiet" onClick={() => summarize(event.id).then(onStarted, (err: Error) => setError(err.message))}>{text}</button>
   );
   if (!event.ended_at) return <p className="muted">Written once the event ends.</p>;
-  if (!hasKey) return <p className="muted">Waiting for an LLM key. <Link href="/settings">Add one in Settings</Link>.</p>;
+  if (event.job_status === 'running') return <p className="muted">Being written…</p>;
+  if (!shared && !own) return <p className="muted">Summaries need an LLM. <Link href="/settings">Enter your API key and model</Link>.</p>;
   if (error) return <p className="error" role="alert">{error}</p>;
   if (!event.job_status) return <><p className="muted">Not written, because of your settings.</p>{write('Write a summary')}</>;
   if (event.job_status === 'failed') return <><p className="error">No summary. {event.job_error}</p>{write('Try again')}</>;
-  if (event.job_error) return <p className="muted">Not written yet, it will be tried again. {event.job_error}</p>;
+  if (event.job_error || !shared) return <><p className="muted">Not written yet{shared && ', it will be tried again'}. {event.job_error}</p>{own && write('Write it with my key')}</>;
   return <p className="muted">Being written…</p>;
 }
 

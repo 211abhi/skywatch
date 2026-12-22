@@ -1,4 +1,6 @@
 import { spawn } from 'node:child_process';
+import { lookup } from 'node:dns/promises';
+import { BlockList, isIPv6 } from 'node:net';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { config } from '../config.js';
@@ -20,6 +22,18 @@ export function isLiveUrl(url: string): boolean {
   } catch {
     return false;
   }
+}
+
+const INTERNAL = new BlockList();
+for (const [net, bits] of [['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0', 10], ['127.0.0.0', 8], ['169.254.0.0', 16], ['172.16.0.0', 12],
+  ['192.0.0.0', 24], ['192.168.0.0', 16], ['198.18.0.0', 15], ['224.0.0.0', 3]] as const) INTERNAL.addSubnet(net, bits, 'ipv4');
+for (const [net, bits] of [['::', 96], ['64:ff9b::', 96], ['fc00::', 7], ['fe80::', 10], ['ff00::', 8]] as const) INTERNAL.addSubnet(net, bits, 'ipv6');
+
+/** False for this machine and its private networks, which strangers must not reach through this server. */
+export async function isOnInternet(url: string): Promise<boolean> {
+  const host = new URL(url).hostname.replace(/^\[|\]$/g, '');
+  const found = host ? await lookup(host, { all: true }).catch(() => []) : [];
+  return found.length > 0 && found.every((a) => !INTERNAL.check(a.address, isIPv6(a.address) ? 'ipv6' : 'ipv4'));
 }
 
 /** Splits a concatenated JPEG stream. FFD9 cannot occur inside JPEG entropy data, so it ends a frame. */

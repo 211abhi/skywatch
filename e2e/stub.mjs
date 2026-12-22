@@ -88,14 +88,21 @@ const formats = {
       if (b.response_format?.type === 'json_schema') throw new Refuse(400, 'json_schema is not supported');
       const content = [...of('user'), ...of('assistant')].flatMap((m) => list(m.content));
       const images = content.filter((c) => c.type === 'image_url').length;
-      if (images && /pro|text/.test(b.model)) throw new Refuse(400, 'this model does not support images');
+      if (provider === 'groq') {
+        if (images > 3) throw new Refuse(400, 'test: too many pictures');
+        if (images * 2048 + b.max_tokens > 7000) throw new Refuse(413, 'test: too many tokens for one request');
+        if (b.messages.some((m) => 'reasoning_content' in m)) throw new Refuse(400, "property 'reasoning_content' is unsupported");
+        if (/gpt-oss/.test(b.model) && b.reasoning_format) throw new Refuse(400, 'reasoning_format is not supported');
+        if (/llama/.test(b.model) && b.reasoning_effort) throw new Refuse(400, 'reasoning_effort is not supported');
+      }
+      if (images && /pro|text|oss/.test(b.model)) throw new Refuse(400, 'this model does not support images');
       // DeepSeek's adapter puts the schema first
       return { model: b.model, system: system.slice(Math.max(0, system.search(/You (screen|review|answer)/))), text: textOf(content), images, results: of('tool').map((m) => textOf(m.content)), tools: (b.tools ?? []).map((t) => t.function.name) };
     },
     write: (a, r) => ({
       id: 'chat_1', object: 'chat.completion', created: 1, model: r.model, usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
       choices: [{ index: 0, finish_reason: a.calls ? 'tool_calls' : 'stop', message: {
-        role: 'assistant', content: a.text ?? '', reasoning_content: 'hm',
+        role: 'assistant', content: a.text ?? '', [r.provider === 'groq' ? 'reasoning' : 'reasoning_content']: 'hm',
         ...(a.calls && { tool_calls: a.calls.map(([name, args]) => ({ id: callId(), type: 'function', function: { name, arguments: JSON.stringify(args) } })) }),
       } }],
     }),
@@ -117,7 +124,7 @@ const formats = {
     }),
   },
 };
-const FORMAT = { anthropic: 'anthropic', openai: 'responses', xai: 'responses', deepseek: 'chat', custom: 'chat', google: 'google' };
+const FORMAT = { anthropic: 'anthropic', openai: 'responses', xai: 'responses', deepseek: 'chat', groq: 'chat', custom: 'chat', google: 'google' };
 
 let sender;
 http.createServer(async (req, res) => {
@@ -150,6 +157,7 @@ http.createServer(async (req, res) => {
     const format = formats[FORMAT[provider]];
     const r = format.read(JSON.parse(body), provider, path);
     if (r.model === 'missing-model') throw new Refuse(404, 'no such model');
+    r.provider = provider;
     r.question = r.system.startsWith('You screen') ? JSON.parse(r.text).latest_message : '';
     const answer = think(r);
     log.push({ provider, key, path, ...r, answer });

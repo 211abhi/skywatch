@@ -18,7 +18,7 @@ services:
     restart: unless-stopped
     init: true
     mem_limit: 512m
-    ports: ["127.0.0.1:3300:3000"]
+    ports: ["127.0.0.1:3500:3000"]
     logging: *logging
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
@@ -30,7 +30,7 @@ services:
     mem_limit: 3g
     cpus: 2 # object detection would otherwise take every core
     stop_grace_period: 30s
-    ports: ["127.0.0.1:3301:4000"]
+    ports: ["127.0.0.1:3501:4000"]
     depends_on:
       db: { condition: service_healthy }
       storage: { condition: service_started }

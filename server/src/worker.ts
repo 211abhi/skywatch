@@ -1,8 +1,7 @@
 import { initDb, pool, query } from './db.js';
 import { Declined, describeError, isBadRequest, UnusableAnswer } from './llm/client.js';
-import type { Llm } from './llm/providers.js';
+import { serverLlm, type Llm } from './llm/providers.js';
 import { summarizeEvent } from './llm/summarize.js';
-import { getLlm } from './settings.js';
 
 const CONCURRENCY = 2;
 const MAX_BAD_ANSWERS = 3;
@@ -47,10 +46,11 @@ async function run(job: Job, llm: Llm): Promise<void> {
 let stopping = false;
 const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+const llm = serverLlm();
+
 async function loop(): Promise<void> {
   while (!stopping) {
     try {
-      const llm = await getLlm();
       const job = llm && (await claim()); // without a key, jobs simply wait
       if (job) await run(job, llm);
       else await pause(1000);

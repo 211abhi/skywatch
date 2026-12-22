@@ -2,7 +2,8 @@
 
 import Link from 'next/link';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { call, del, get, post, useLoad, type ChatMessage, type ChatSession, type Settings } from '@/lib/api';
+import { call, del, get, llmHeaders, post, useLoad, useOwnLlm, type ChatMessage, type ChatSession, type Settings } from '@/lib/api';
+import { OwnKey } from '../llm-key';
 import { Answer } from './answer';
 
 const EXAMPLES = ['What happened in the last 24 hours?', 'Which events had a person in them?', 'Which alerts fired most often this week?'];
@@ -30,6 +31,7 @@ const remembered = () => {
 export default function Chat() {
   const sessions = useLoad<ChatSession[]>('/chat/sessions');
   const settings = useLoad<Settings>('/settings');
+  const own = useOwnLlm();
   const [current, setCurrent] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [draft, setDraft] = useState('');
@@ -105,7 +107,7 @@ export default function Chat() {
         setCurrent(id);
       }
       const res = await call(`/chat/sessions/${id}/messages`, {
-        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ question }), signal: abort.signal,
+        method: 'POST', headers: { 'content-type': 'application/json', ...llmHeaders() }, body: JSON.stringify({ question }), signal: abort.signal,
       });
       if (!res.ok || !res.body) throw new Error((await res.json().catch(() => null))?.error ?? 'The question could not be sent.');
       void sessions.reload();
@@ -149,7 +151,8 @@ export default function Chat() {
     e.preventDefault();
     void ask(draft);
   };
-  const noKey = settings.data?.llm.ready === false;
+  const llm = settings.data?.llm;
+  const noKey = !own && llm?.ready === false;
 
   return (
     <div className="chat">
@@ -177,13 +180,12 @@ export default function Chat() {
           {messages.length === 0 && (
             <>
               <h1>Ask about your <em>footage</em></h1>
-              {noKey ? (
-                <p>Answers need an LLM key. <Link href="/settings">Add one in Settings</Link>.</p>
-              ) : (
+              {!noKey && (
                 <div className="examples">{EXAMPLES.map((q) => <button key={q} onClick={() => ask(q)}>{q}</button>)}</div>
               )}
             </>
           )}
+          {noKey && llm && <OwnKey status={llm} />}
           {messages.map((m) => (
             <div key={m.id} className={`msg ${m.role}`}>
               {m.role === 'assistant' ? <Answer text={m.content} /> : m.content}
@@ -210,6 +212,11 @@ export default function Chat() {
           />
           <button className="primary" disabled={!draft.trim() || !!step || noKey}>Ask</button>
         </form>
+        {(own || llm?.ready) && (
+          <p className="small muted">
+            Answered by {own?.model ?? llm?.model} with {own ? 'your own key' : 'the key everyone here shares'}. <Link href="/settings">{own ? 'Change' : 'Use your own key'}</Link>
+          </p>
+        )}
       </div>
     </div>
   );

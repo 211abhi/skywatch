@@ -52,8 +52,8 @@ export async function screenQuestion(
 }
 
 const CITATION = /\[event:([^\]\s]*)\]/gi;
-/** Claude, OpenAI and DeepSeek keys start with sk-, Grok keys with xai-, Gemini keys with AIza. */
-const KEY_PATTERN = /\b(sk-[A-Za-z0-9_-]{16,}|xai-[A-Za-z0-9]{16,}|AIza[A-Za-z0-9_-]{20,})/;
+/** Claude, OpenAI and DeepSeek keys start with sk-, Groq keys with gsk_, Grok keys with xai-, Gemini keys with AIza. */
+const KEY_PATTERN = /\b(sk-[A-Za-z0-9_-]{16,}|gsk_[A-Za-z0-9]{16,}|xai-[A-Za-z0-9]{16,}|AIza[A-Za-z0-9_-]{20,})/;
 /** Lines long enough that repeating one can only mean the prompt was copied out. */
 const PROMPT_LINES = CHAT_PROMPT.split('\n').map((l) => l.replace(/^- /, '').trim()).filter((l) => l.length > 60);
 

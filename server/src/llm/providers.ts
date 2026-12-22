@@ -1,11 +1,12 @@
 import { createDeepSeek } from '@ai-sdk/deepseek';
 import { createGoogle } from '@ai-sdk/google';
+import { createGroq } from '@ai-sdk/groq';
 import { createOpenAI } from '@ai-sdk/openai';
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import { createXai } from '@ai-sdk/xai';
 import type { LanguageModel } from 'ai';
 
-export const PROVIDER_IDS = ['anthropic', 'openai', 'deepseek', 'xai', 'google', 'custom'] as const;
+export const PROVIDER_IDS = ['groq', 'anthropic', 'openai', 'deepseek', 'xai', 'google', 'custom'] as const;
 export type ProviderId = (typeof PROVIDER_IDS)[number];
 
 /** Everything needed to make a call. */
@@ -17,19 +18,32 @@ export interface Llm {
 
 interface Provider {
   name: string;
-  /** Deployed key and address. The address is only ever set by the deployment, never from the webapp. */
+  /** The server's key, used for everyone who does not bring their own, and the address. Both only ever come from the deployment. */
   apiKey: string | null;
   baseUrl: string;
-  /** The first one is the default. Settings also lists every other model the key can use. */
+  /** The first one is the default. The webapp also lists every other model a visitor's key can use. */
   models: string[];
   /** Small model that screens chat questions; null means the selected model does it. */
   guardModel: string | null;
+  /**
+   * For accounts that allow little per request and minute: the longest answer in tokens. Pictures are then joined
+   * into contact sheets, and lookups return less.
+   */
+  smallRequests?: number;
 }
 
 const env = (name: string) => process.env[name]?.trim() || null;
 const url = (name: string, fallback: string) => (env(name) ?? fallback).replace(/\/+$/, '');
 
 export const PROVIDERS: Record<ProviderId, Provider> = {
+  groq: {
+    name: 'Groq',
+    apiKey: env('GROQ_API_KEY'),
+    baseUrl: url('GROQ_BASE_URL', 'https://api.groq.com/openai/v1'),
+    models: ['qwen/qwen3.8-27b', 'openai/gpt-oss-120b', 'openai/gpt-oss-20b'], // only qwen sees images
+    guardModel: 'openai/gpt-oss-20b',
+    smallRequests: 2048, // the free plan allows 8,000 tokens a minute, and each picture counts as 2,048
+  },
   anthropic: {
     name: 'Claude (Anthropic)',
     apiKey: env('ANTHROPIC_API_KEY'),
@@ -80,7 +94,7 @@ export const isAvailable = (id: ProviderId) => PROVIDERS[id].baseUrl !== '';
 export const asProvider = (value: string | null | undefined): ProviderId | null =>
   PROVIDER_IDS.find((id) => id === value) ?? null;
 
-/** Used unless Settings says otherwise: LLM_PROVIDER, or the first provider that has a deployed key. */
+/** The provider of the server's own key: LLM_PROVIDER, or the first one that has a key. */
 export const DEFAULT_PROVIDER: ProviderId = (() => {
   const named = env('LLM_PROVIDER');
   if (!named) return PROVIDER_IDS.find((id) => PROVIDERS[id].apiKey && isAvailable(id)) ?? 'anthropic';
@@ -100,6 +114,7 @@ export const guardModel = (id: ProviderId, model: string): string =>
 export function languageModel({ provider, apiKey, model }: Llm): LanguageModel {
   const options = { apiKey, baseURL: PROVIDERS[provider].baseUrl };
   switch (provider) {
+    case 'groq': return createGroq(options)(model);
     case 'openai': return createOpenAI(options)(model);
     case 'deepseek': return createDeepSeek(options)(model);
     case 'xai': return createXai(options)(model);
@@ -109,10 +124,43 @@ export function languageModel({ provider, apiKey, model }: Llm): LanguageModel {
   }
 }
 
-/** Footage is sensitive, so providers that keep requests unless told otherwise are told not to. */
-export const PROVIDER_OPTIONS = { openai: { store: false }, xai: { store: false } };
+/** The LLM used for everyone who does not bring a key. Null until the deployment has a key and a model. */
+export function serverLlm(): Llm | null {
+  const provider = DEFAULT_PROVIDER;
+  const { apiKey } = PROVIDERS[provider];
+  const model = defaultModel(provider);
+  return apiKey && model ? { provider, apiKey, model } : null;
+}
 
-const NOT_FOR_CHAT = /embed|tts|whisper|image|imagine|audio|realtime|moderation|dall-e|sora|veo|imagen|lyria|transcribe|live|video|aqa/i;
+/** What anyone may see. Nothing about the server's key except whether there is one. */
+export function llmStatus() {
+  const own = serverLlm();
+  return {
+    ready: own !== null,
+    model: own?.model ?? null,
+    name: own && PROVIDERS[own.provider].name,
+    providers: PROVIDER_IDS.filter(isAvailable).map((id) => ({
+      id,
+      name: PROVIDERS[id].name,
+      models: PROVIDERS[id].models,
+      guardModel: guardModel(id, 'the selected model'),
+    })),
+  };
+}
+
+/** Footage is sensitive, so providers that keep requests unless told otherwise are told not to. */
+export const providerOptions = ({ provider, model }: Llm) => ({
+  openai: { store: false },
+  xai: { store: false },
+  // Groq documents pictures with plain JSON mode only, and gpt-oss refuses the reasoning format option.
+  ...(provider === 'groq' && { groq: { structuredOutputs: false, ...(/qwen3/.test(model) && { reasoningFormat: 'parsed' as const }) } }),
+});
+
+/** Groq refuses a reasoning effort for models that do not reason. */
+export const reasoningEffort = <E extends string>({ provider, model }: Llm, effort: E): E | 'low' | undefined =>
+  provider !== 'groq' ? effort : /qwen3|gpt-oss/.test(model) ? 'low' : undefined;
+
+const NOT_FOR_CHAT = /embed|tts|orpheus|guard|whisper|image|imagine|audio|realtime|moderation|dall-e|sora|veo|imagen|lyria|transcribe|live|video|aqa/i;
 
 /** The models this key can use, straight from the provider. */
 export async function listModels(provider: ProviderId, apiKey: string): Promise<string[]> {

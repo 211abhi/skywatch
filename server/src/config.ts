@@ -18,9 +18,9 @@ export const config = {
     accessKeyId: process.env.S3_ACCESS_KEY ?? '',
     secretAccessKey: process.env.S3_SECRET_KEY ?? '',
   },
-  /** Encrypts the API keys saved from the webapp and signs login sessions. */
+  /** Signs login sessions and the addresses that live streams are sent to. */
   appSecret: process.env.APP_SECRET ?? '',
-  /** Asked for by the webapp when set. Required for any address other than localhost. */
+  /** Asked for by the webapp when set. Empty: anyone who can reach WEB_ORIGIN can use everything. */
   appPassword: process.env.APP_PASSWORD ?? '',
   ffmpeg: process.env.FFMPEG_PATH || 'ffmpeg',
   ffprobe: process.env.FFPROBE_PATH || 'ffprobe',
@@ -28,9 +28,9 @@ export const config = {
   maxUploadMb: num('MAX_UPLOAD_MB', 2048),
 };
 
-if (config.appPassword) {
-  if (config.appPassword.length < 12) throw new Error('APP_PASSWORD must have at least 12 characters');
-  if (config.appSecret.length < 16) throw new Error('APP_PASSWORD needs APP_SECRET (16+ characters) as well');
-} else if (!['localhost', '127.0.0.1'].includes(new URL(config.webOrigin).hostname)) {
-  throw new Error('Set APP_PASSWORD: without it, anyone who can reach WEB_ORIGIN could use this app');
-}
+const local = ['localhost', '127.0.0.1'].includes(new URL(config.webOrigin).hostname);
+/** Strangers can use this server. */
+export const isPublic = !local && !config.appPassword;
+
+if (config.appPassword && config.appPassword.length < 12) throw new Error('APP_PASSWORD must have at least 12 characters');
+if ((config.appPassword || !local) && config.appSecret.length < 16) throw new Error('Set APP_SECRET (16+ characters)');

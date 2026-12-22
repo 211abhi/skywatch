@@ -11,7 +11,7 @@ Skywatch watches video from a drone or camera that holds one fixed view. When th
 - **Alert rules** on object, zone, time of day and length of stay, shown in the browser as they happen.
 - **LLM summaries** with a title, severity, category and observations.
 - **Chat** over events, detections, alerts and the frames themselves, with guardrails before, during and after the model.
-- **A choice of LLM**: Claude, OpenAI, DeepSeek, Grok, Gemini, or any server with an OpenAI-compatible API. Switch in the webapp.
+- **A choice of LLM**: Groq, Claude, OpenAI, DeepSeek, Grok, Gemini, or any server with an OpenAI-compatible API. Visitors can use their own key and model.
 - **Metadata and telemetry.** GPS position, camera and recording date are read from uploads; drone telemetry can be joined to every frame.
 - **Storage limits** by age and total size.
 
@@ -134,7 +134,7 @@ sequenceDiagram
 | Files | **SeaweedFS** | Built for very many small files, which is what frames are, and light enough for one machine. It speaks S3, so any S3 service can replace it. |
 | Live updates | **Server-sent events** | Updates only go from server to browser. Plain HTTP passes through proxies and browsers reconnect by themselves. |
 | Claude | **Anthropic SDK** | Gives direct access to structured output, tools and fallback when a request is declined. |
-| Other LLMs | **Vercel AI SDK** | One interface for OpenAI, DeepSeek, Grok, Gemini and OpenAI-compatible servers. |
+| Other LLMs | **Vercel AI SDK** | One interface for Groq, OpenAI, DeepSeek, Grok, Gemini and OpenAI-compatible servers. |
 | Containers | **Docker Compose** | The whole system starts with one command, on a laptop or on a server. |
 | Delivery | **GitHub Actions, GHCR** | Builds happen in CI, so the server only downloads finished images. |
 | Tests | **Vitest, Docker Compose** | Quick unit tests for the logic, and an end-to-end test against the real containers. |
@@ -146,7 +146,7 @@ sequenceDiagram
 - **No request is large or slow.** Videos arrive in 8 MB parts and are stored after the reply. Live streams from other networks arrive as 4-second pieces over HTTPS, so they pass through Cloudflare and need no open ports. ffmpeg can send these by itself, so there is no extra program to install.
 - **Live video is never stalled by detection.** Reading and processing run side by side. When detection falls behind, some frames skip YOLOX but are still stored.
 - **The LLM sees the right frames.** Those that show moving objects best are chosen, and enlarged close-ups are added so that colors and lettering can be read.
-- **Models without vision still work.** Each model is shown a small test picture when you save it. If it can't see it, it gets the detector's records and is told to say so.
+- **Models without vision still work.** Each model is shown a small test picture before it is used. If it can't see it, it gets the detector's records and is told to say so.
 - **Rules look at objects, not at what moved.** A parked car in a zone matches a "car" rule whenever something else opens an event. Draw the zone to leave it out.
 - **An event is cut at its longest length.** If things keep moving, a new event follows.
 
@@ -158,7 +158,7 @@ You need [Docker](https://docs.docker.com/get-docker/) with Compose. Nothing els
 cp .env.example .env
 ```
 
-Fill in the four secrets in `.env` (letters and digits only, for example from `openssl rand -hex 24`) and any LLM keys you have. Then:
+Fill in the four secrets in `.env` (letters and digits only, for example from `openssl rand -hex 24`) and an LLM key if you have one. Then:
 
 ```sh
 docker compose up --build
@@ -176,13 +176,13 @@ Open **http://localhost:3000**. Use `localhost` and not `127.0.0.1`, because the
 | Variable | Purpose |
 |---|---|
 | `POSTGRES_PASSWORD`, `S3_ACCESS_KEY`, `S3_SECRET_KEY` | Required. Credentials between the containers. |
-| `APP_SECRET` | Required, 16+ characters. Encrypts saved LLM keys and signs sessions. If you change it, save those keys again. |
-| `APP_PASSWORD` | The webapp's password, 12+ characters. Optional on `localhost`, required for any other address. |
+| `APP_SECRET` | Required, 16+ characters. Signs sessions and the addresses that live streams are sent to. |
+| `APP_PASSWORD` | Optional, 12+ characters. Makes the webapp ask for a password. Without it, everyone who can reach the webapp can use and change everything. |
 | `WEB_ORIGIN` | Address of the webapp. Default `http://localhost:3000`. |
 | `PUBLIC_API_URL` | Address of the API as the browser sees it. Built into the webapp image. |
-| `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `DEEPSEEK_API_KEY`, `XAI_API_KEY`, `GEMINI_API_KEY` | Default LLM keys, all optional. |
-| `CUSTOM_LLM_NAME`, `CUSTOM_LLM_BASE_URL`, `CUSTOM_LLM_API_KEY` | Any server with an OpenAI-compatible API, such as OpenRouter, Groq or Ollama. |
-| `LLM_PROVIDER`, `LLM_MODEL`, `GUARD_MODEL` | Default provider, model and screening model. |
+| `GROQ_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `DEEPSEEK_API_KEY`, `XAI_API_KEY`, `GEMINI_API_KEY` | The server's own LLM key. Optional; one is enough. |
+| `CUSTOM_LLM_NAME`, `CUSTOM_LLM_BASE_URL`, `CUSTOM_LLM_API_KEY` | Any server with an OpenAI-compatible API, such as OpenRouter or Ollama. |
+| `LLM_PROVIDER`, `LLM_MODEL`, `GUARD_MODEL` | Provider, model and screening model for the server's key. Default: the first provider with a key. |
 | `MAX_UPLOAD_MB` | Largest upload. Default 2048. |
 
 ## Settings
@@ -200,7 +200,7 @@ Everything below is changed in the webapp and applies without a restart.
 | | Timezone | UTC |
 | Storage | Days to keep footage without events, events, original videos, and chats | Forever |
 | | Most storage to use | No limit |
-| LLM | Provider, model, API key | From `.env` |
+| Your LLM key | Provider, model, API key, for this browser only | The server's key |
 | Summaries and chat | Write summaries for every event, only those with alerts, or on request | Every event |
 | | Frames sent per summary | 8 |
 | | Chat questions per minute | 12 |
@@ -222,9 +222,11 @@ If a password is set, add `-H "authorization: Bearer YOUR_PASSWORD"`.
 
 ## LLM providers
 
-- **Keys** in `.env` are the defaults. A key saved in the webapp replaces the one for that provider until you remove it. It is tested first, then stored encrypted.
+- **The server's key** in `.env` writes the automatic summaries and answers everyone who has no key of their own.
+- **Your own key**, entered in the webapp with a model, is used for your questions and the summaries you ask for. It stays in your browser, travels with those requests only, and is never stored on the server.
+- **Groq** works within the small limits of its free plan: frames are joined into contact sheets and answers are kept short. The plan still allows only about 100 requests a day per model.
 - **Models** come from the provider's own list, so new ones appear by themselves. You can also type an ID.
-- **Screening.** A small model from the same provider screens chat questions. `GUARD_MODEL` changes it for the default provider.
+- **Screening.** A small model from the same provider screens chat questions. `GUARD_MODEL` changes it for the server's provider.
 - **Privacy.** Frames and questions go to the provider you choose. OpenAI and xAI are asked not to store them; other providers follow their own terms. With Ollama or vLLM on your own machine, nothing leaves it.
 
 ## Chat guardrails
@@ -237,9 +239,9 @@ Guardrails lower the risk but do not remove it. Check important answers against 
 
 ## Security
 
-- The server refuses to start on any address other than `localhost` without a password.
-- Sessions use a signed `HttpOnly`, `SameSite=Strict` cookie. Failed sign-ins are limited, and every route except health and sign-in is protected. Senders of live video use a key that works for one source only.
-- LLM keys are encrypted with AES-256-GCM. The browser only ever sees their last four characters.
+- **Without `APP_PASSWORD` the app is open.** Everyone who can reach it can watch, upload, change settings, read all chats and delete footage. Such a server refuses live addresses inside its own network.
+- With a password, sessions use a signed `HttpOnly`, `SameSite=Strict` cookie. Failed sign-ins are limited, and every route except health and sign-in is protected. Senders of live video use a key that works for one source only.
+- LLM keys entered in the webapp stay in that browser and are never stored on the server. The server's own key is never sent to a browser.
 - Requests from other websites are refused, not only hidden by CORS.
 - Camera passwords are removed before a source is sent to the browser.
 - Stream addresses are limited to network video protocols, and uploads to real video containers, so neither can be used to read files on the server.
@@ -260,7 +262,8 @@ Scripts can use the same API as the webapp, with `authorization: Bearer YOUR_PAS
 | `GET /events`, `GET /events/:id`, `POST /events/:id/summarize` | Events and their summaries |
 | `GET /frames/:id/image`, `GET /alerts`, `GET /stats` | Pictures, alerts, totals |
 | `GET /rules`, `POST /rules`, `PUT /rules/:id`, `DELETE /rules/:id` | Alert rules |
-| `GET /settings`, `PUT /settings/pipeline`, `PUT /settings/llm` | Settings |
+| `GET /settings`, `PUT /settings/pipeline` | Settings |
+| `POST /llm/check`, `POST /llm/models` | Try an own LLM key, list its models. Send it as `x-llm-provider`, `x-llm-model` and `x-llm-key` when asking or summarizing |
 | `GET /storage`, `POST /storage/preview` | Space used, and what new limits would delete |
 | `/chat/sessions`, `/chat/sessions/:id/messages` | Chat |
 
@@ -296,7 +299,7 @@ server/src/               api and worker
   api.ts, worker.ts       the two entry points
   auth.ts                 sign-in
   db.ts                   schema, transactions, push messages
-  settings.ts             settings with limits and defaults, encrypted keys
+  settings.ts             settings with limits and defaults
   retention.ts            storage limits and cleanup
   storage.ts              S3
   uploads.ts              uploads in parts
@@ -310,7 +313,7 @@ deploy/                   reference copies of the server's files
 ## Known limits
 
 - **The camera has to hold still.** Moving it makes everything look like a change.
-- **One operator.** There is one password and no separate user accounts.
+- **No user accounts.** Everyone shares the same footage, settings and chats, with one optional password for all.
 - **One `api` process.** Pipelines keep their state in memory, so `api` cannot run twice. `worker` can.
 - **80 object types**, those of the COCO dataset. Small or distant objects are sometimes mislabelled.
 - **Processor time.** Detection takes about 0.1 to 0.2 s per frame while an event is open, up to one core per live source.

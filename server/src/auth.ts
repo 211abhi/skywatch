@@ -26,7 +26,7 @@ export function isValidSession(token: string | undefined, now = Date.now()): boo
   return !!expires && !!signature && same(signature, sign(expires)) && Number(expires) > now;
 }
 
-/** One operator, one password. Without APP_PASSWORD (local use only) everything is open. */
+/** One password for everyone. Without APP_PASSWORD everything is open. */
 export function registerAuth(app: FastifyInstance): void {
   const secure = config.webOrigin.startsWith('https:') ? '; Secure' : '';
   const setCookie = (value: string, seconds: number) =>

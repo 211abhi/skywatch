@@ -121,11 +121,11 @@ export function Assistant(props: Props) {
               <option value="alerts">Only events that raised an alert</option>
               <option value="manual">Only events where I ask for one</option>
             </select>
-            <span className="small muted">Each summary is a paid request to your LLM provider. You can always ask for one on the event’s page.</span>
+            <span className="small muted">These use the server’s LLM key. You can always ask for one on the event’s page, which uses your own key if you entered one.</span>
           </label>
           <div className="cols">
             <Num label="Frames sent per summary" hint="More detail, higher cost. Up to 3 close-ups are added." min={1} max={16} value={s.summaryFrames} onChange={(v) => set({ summaryFrames: v! })} />
-            <Num label="Chat questions per minute" hint="Protects you from runaway costs." min={1} max={200} value={s.chatPerMinute} onChange={(v) => set({ chatPerMinute: v! })} />
+            <Num label="Chat questions per minute" hint="For everyone who uses the server’s key together, and for each own key." min={1} max={200} value={s.chatPerMinute} onChange={(v) => set({ chatPerMinute: v! })} />
           </div>
         </>
       )}

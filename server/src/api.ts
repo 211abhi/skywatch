@@ -1,6 +1,6 @@
 import cors from '@fastify/cors';
 import multipart from '@fastify/multipart';
-import Fastify, { type FastifyReply } from 'fastify';
+import Fastify, { type FastifyReply, type FastifyRequest } from 'fastify';
 import { randomUUID } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
 import { rm, stat } from 'node:fs/promises';
@@ -10,14 +10,15 @@ import { PassThrough } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { z } from 'zod';
 import { ingestKey, isIngestKey, registerAuth } from './auth.js';
-import { config } from './config.js';
+import { config, isPublic } from './config.js';
 import { initDb, listen, pool, push, query } from './db.js';
 import { answerQuestion, NoKeyError } from './llm/chat.js';
 import { checkModel, describeError } from './llm/client.js';
 import { MAX_QUESTION_CHARS } from './llm/guard.js';
-import { isAvailable, listModels, PROVIDER_IDS, PROVIDERS } from './llm/providers.js';
+import { isAvailable, listModels, llmStatus, PROVIDER_IDS, serverLlm, type Llm } from './llm/providers.js';
+import { summarizeEvent } from './llm/summarize.js';
 import { LABELS } from './pipeline/detector.js';
-import { isLiveUrl } from './pipeline/ffmpeg.js';
+import { isLiveUrl, isOnInternet } from './pipeline/ffmpeg.js';
 import { SourceManager } from './pipeline/manager.js';
 import type { SourceRow } from './pipeline/source.js';
 import { parseTelemetry } from './pipeline/telemetry.js';
@@ -60,6 +61,18 @@ registerAuth(app);
 await app.register(multipart, { limits: { fileSize: config.maxUploadMb * 1024 * 1024, files: 2, fields: 5 } });
 
 await registerUploads(app);
+
+const Key = z.string().trim().min(4).max(500).regex(/^[\x21-\x7e]+$/, 'has characters that no API key has');
+const OwnLlm = z.object({
+  provider: z.enum(PROVIDER_IDS).refine(isAvailable, 'is not set up on this server'),
+  model: z.string().trim().min(1).max(200),
+  apiKey: Key,
+});
+/** A visitor's own key comes with each request that needs it. It is used for that request and never stored. */
+function ownLlm({ headers }: FastifyRequest): Llm | null {
+  if (!headers['x-llm-key']) return null;
+  return OwnLlm.parse({ provider: headers['x-llm-provider'], model: headers['x-llm-model'], apiKey: headers['x-llm-key'] });
+}
 
 const idOf = (params: unknown) => z.object({ id: z.uuid() }).parse(params).id;
 
@@ -140,6 +153,9 @@ app.post('/sources/live', async (req) => {
   const body = z
     .object({ name: Name, url: z.string().max(1000).refine(isLiveUrl, 'must be an rtsp, rtmp, srt, udp or http(s) address') })
     .parse(req.body);
+  if (isPublic && !(await isOnInternet(body.url))) {
+    throw new HttpError(400, 'This address is not reachable from the internet. Use “Send a live stream from my network” instead.');
+  }
   const [row] = await query<SourceRow>(`INSERT INTO sources (name, kind, url) VALUES ($1, 'live', $2) RETURNING *`, [body.name, body.url]);
   manager.launch(row!);
   return publicSource(row!);
@@ -340,15 +356,29 @@ app.get('/events/:id', async (req) => {
 
 /** Writes the summary, or writes it again, for example after choosing another model. The old one stays until then. */
 app.post('/events/:id/summarize', async (req) => {
+  const id = idOf(req.params);
+  const own = ownLlm(req);
   const rows = await query(
-    `INSERT INTO jobs (event_id) SELECT id FROM events WHERE id=$1 AND ended_at IS NOT NULL
-     ON CONFLICT (event_id) DO UPDATE SET status='queued', attempts=0, error=NULL, run_after=now() WHERE jobs.status <> 'running'
+    `INSERT INTO jobs (event_id, status, locked_at) SELECT id, $2, now() FROM events WHERE id=$1 AND ended_at IS NOT NULL
+     ON CONFLICT (event_id) DO UPDATE SET status=$2, locked_at=now(), attempts=0, error=NULL, run_after=now() WHERE jobs.status <> 'running'
      RETURNING event_id`,
-    [idOf(req.params)],
+    [id, own ? 'running' : 'queued'],
   );
   if (!rows.length) throw new HttpError(409, 'This event has not ended, or its summary is being written now');
+  if (own) void summarizeWith(own, id); // here and not in the worker, so that the key is never written down
   return { ok: true };
 });
+
+async function summarizeWith(llm: Llm, eventId: string): Promise<void> {
+  const finish = (status: string, error: string | null) => query('UPDATE jobs SET status=$2, error=$3 WHERE event_id=$1', [eventId, status, error]);
+  try {
+    await summarizeEvent(eventId, llm);
+    await finish('done', null);
+  } catch (err) {
+    await finish('failed', describeError(err)).catch(() => {});
+    await push({ type: 'event', eventId, state: 'summary_failed' }).catch(() => {});
+  }
+}
 
 app.get('/frames/:id/image', async (req, reply) => {
   const [frame] = await query<{ img_key: string | null }>('SELECT img_key FROM frames WHERE id=$1', [idOf(req.params)]);
@@ -407,7 +437,7 @@ app.delete('/rules/:id', async (req) => {
 });
 
 // ---------- settings ----------
-app.get('/settings', async () => ({ pipeline: await settings.getPipelineSettings(), llm: await settings.getLlmStatus() }));
+app.get('/settings', async () => ({ pipeline: await settings.getPipelineSettings(), llm: llmStatus() }));
 
 app.put('/settings/pipeline', async (req) => {
   const changes = settings.PipelineSchema.partial().parse(req.body);
@@ -422,44 +452,20 @@ app.get('/storage', usage);
 app.post('/storage/preview', async (req) =>
   preview({ ...(await settings.getPipelineSettings()), ...settings.PipelineSchema.partial().parse(req.body) }));
 
-const Provider = z.enum(PROVIDER_IDS).refine(isAvailable, 'is not set up on this server');
-
-/** Every model the key in use can reach. The browser shows the built-in suggestions if this fails. */
-app.get('/settings/llm/models/:provider', async (req) => {
-  const { provider } = z.object({ provider: Provider }).parse(req.params);
-  const key = await settings.getApiKey(provider);
-  if (!key) return [];
-  return listModels(provider, key).catch((err: Error) => {
+// ---------- a visitor's own LLM key ----------
+/** Every model the key can use. The browser shows the built-in suggestions if this fails. */
+app.post('/llm/models', async (req) => {
+  const { provider, apiKey } = OwnLlm.pick({ provider: true, apiKey: true }).parse(req.body);
+  return listModels(provider, apiKey).catch((err: Error) => {
     throw new HttpError(502, err.message);
   });
 });
 
-/** Tries the key and model before anything is saved. */
-app.put('/settings/llm', async (req) => {
-  const body = z
-    .object({
-      provider: Provider,
-      model: z.string().trim().min(1).max(200),
-      apiKey: z.string().trim().min(4).max(500).regex(/^[\x21-\x7e]+$/, 'has characters that no API key has').optional(),
-    })
-    .parse(req.body);
-  if (body.apiKey && config.appSecret.length < 16) {
-    throw new HttpError(400, 'Not saved. Set APP_SECRET (16+ characters) on the server first.');
-  }
-  const apiKey = body.apiKey ?? (await settings.getApiKey(body.provider));
-  if (!apiKey) throw new HttpError(400, `Not saved. Enter an API key for ${PROVIDERS[body.provider].name}.`);
-  const { vision } = await checkModel({ ...body, apiKey }, true).catch((err) => {
+/** Tries a key and model, so that the browser only keeps what works. */
+app.post('/llm/check', async (req) =>
+  checkModel(OwnLlm.parse(req.body), true).catch((err) => {
     throw new HttpError(400, `Not saved. ${describeError(err)}`);
-  });
-  await settings.saveLlm(body.provider, body.model, body.apiKey);
-  return { ...(await settings.getLlmStatus()), vision };
-});
-
-/** Forgets the webapp's key, which puts the deployed key, if there is one, back in use. */
-app.delete('/settings/llm/key/:provider', async (req) => {
-  await settings.deleteLlmKey(z.object({ provider: Provider }).parse(req.params).provider);
-  return settings.getLlmStatus();
-});
+  }));
 
 // ---------- chat ----------
 app.get('/chat/sessions', async () => query('SELECT * FROM chat_sessions ORDER BY created_at DESC LIMIT 100'));
@@ -472,7 +478,7 @@ app.get('/chat/sessions/:id/messages', async (req) =>
   query('SELECT id, role, content, guard, event_ids, created_at FROM chat_messages WHERE session_id=$1 ORDER BY id', [idOf(req.params)]));
 
 const answering = new Set<string>();
-let recentQuestions: number[] = [];
+let recentQuestions: { at: number; payer: string }[] = [];
 
 app.post('/chat/sessions/:id/messages', async (req, reply) => {
   const id = idOf(req.params);
@@ -480,16 +486,21 @@ app.post('/chat/sessions/:id/messages', async (req, reply) => {
   const [session] = await query<{ title: string }>('SELECT title FROM chat_sessions WHERE id=$1', [id]);
   if (!session) throw new HttpError(404, 'Chat not found');
   if (answering.has(id)) throw new HttpError(409, 'Still answering the previous question');
-  recentQuestions = recentQuestions.filter((t) => t > Date.now() - 60_000);
-  if (recentQuestions.length >= (await settings.getPipelineSettings()).chatPerMinute) throw new HttpError(429, 'Too many questions. Wait a minute.');
-  recentQuestions.push(Date.now());
+  recentQuestions = recentQuestions.filter((q) => q.at > Date.now() - 60_000);
+  // Everyone without a key shares the server's. Questions with a visitor's key do not count against that.
+  const own = ownLlm(req);
+  const payer = own?.apiKey ?? '';
+  if (recentQuestions.filter((q) => q.payer === payer).length >= (await settings.getPipelineSettings()).chatPerMinute) {
+    throw new HttpError(429, own ? 'Too many questions. Wait a minute.' : 'Too many questions right now. Wait a minute, or use your own API key.');
+  }
+  recentQuestions.push({ at: Date.now(), payer });
 
   answering.add(id);
   const sse = openSse(reply);
   try {
     if (session.title === 'New chat') await query('UPDATE chat_sessions SET title=$2 WHERE id=$1', [id, question.slice(0, 60)]);
     // Goes on if the user leaves the page: the answer is saved and will be there when they come back.
-    const answer = await answerQuestion(id, question, (text) => sse.send('step', { text }));
+    const answer = await answerQuestion(own ?? serverLlm(), id, question, (text) => sse.send('step', { text }));
     sse.send('answer', answer);
   } catch (err) {
     if (!(err instanceof NoKeyError)) console.error('chat:', (err as Error).message);

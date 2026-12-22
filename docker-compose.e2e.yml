@@ -3,9 +3,11 @@
 x-env: &env
   WEB_ORIGIN: http://localhost:13000
   APP_PASSWORD: e2e-password-e2e
-  LLM_PROVIDER: ""
   LLM_MODEL: ""
   GUARD_MODEL: ""
+  GROQ_API_KEY: ""
+  GROQ_BASE_URL: http://stub:9000/groq
+  LLM_PROVIDER: anthropic
   ANTHROPIC_API_KEY: env-key-0000AAAA
   ANTHROPIC_BASE_URL: http://stub:9000/anthropic
   OPENAI_API_KEY: env-key-0000AAAA

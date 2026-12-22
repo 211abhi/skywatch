@@ -155,12 +155,9 @@ CREATE TABLE IF NOT EXISTS summaries (
 
 CREATE TABLE IF NOT EXISTS settings (
   id boolean PRIMARY KEY DEFAULT true CHECK (id),
-  options jsonb NOT NULL DEFAULT '{}',
-  llm_provider text,
-  llm_model text
+  options jsonb NOT NULL DEFAULT '{}'
 );
 INSERT INTO settings DEFAULT VALUES ON CONFLICT DO NOTHING;
-ALTER TABLE settings ADD COLUMN IF NOT EXISTS llm_provider text;
 -- What the user changed; the defaults are in settings.ts. Earlier versions had a column per setting.
 ALTER TABLE settings ADD COLUMN IF NOT EXISTS options jsonb NOT NULL DEFAULT '{}';
 DO $$ BEGIN
@@ -169,23 +166,6 @@ DO $$ BEGIN
     UPDATE settings SET options = jsonb_build_object(
       'beforeS', before_s, 'afterS', after_s, 'sensitivity', sensitivity, 'timezone', timezone) || options;
     ALTER TABLE settings DROP COLUMN before_s, DROP COLUMN after_s, DROP COLUMN sensitivity, DROP COLUMN timezone;
-  END IF;
-END $$;
-
-CREATE TABLE IF NOT EXISTS llm_keys (
-  provider text PRIMARY KEY,
-  key_enc text NOT NULL,
-  key_hint text NOT NULL
-);
--- The first version kept one Claude key inside settings.
-DO $$ BEGIN
-  IF EXISTS (SELECT 1 FROM information_schema.columns
-             WHERE table_schema = current_schema() AND table_name = 'settings' AND column_name = 'llm_key_enc') THEN
-    INSERT INTO llm_keys (provider, key_enc, key_hint)
-      SELECT 'anthropic', llm_key_enc, coalesce(llm_key_hint, '') FROM settings WHERE llm_key_enc IS NOT NULL
-      ON CONFLICT DO NOTHING;
-    UPDATE settings SET llm_provider = 'anthropic' WHERE llm_key_enc IS NOT NULL OR llm_model IS NOT NULL;
-    ALTER TABLE settings DROP COLUMN llm_key_enc, DROP COLUMN llm_key_hint;
   END IF;
 END $$;
 
@@ -227,7 +207,7 @@ export async function initDb(): Promise<void> {
 /** Messages pushed to browsers. Sent through Postgres so the api and worker share one channel. */
 export type PushMessage =
   | { type: 'alert'; alertId: string }
-  | { type: 'event'; eventId: string; state: 'recording' | 'closed' | 'summarized' }
+  | { type: 'event'; eventId: string; state: 'recording' | 'closed' | 'summarized' | 'summary_failed' }
   | { type: 'source'; sourceId: string };
 
 export async function push(message: PushMessage, client: Queryable = pool): Promise<void> {
