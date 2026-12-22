@@ -1,0 +1,59 @@
+# Runs the real containers against stand-ins for the LLM providers. Separate project, volumes and ports, so it
+# never touches your own data:   sh e2e/run.sh
+x-env: &env
+  WEB_ORIGIN: http://localhost:13000
+  APP_PASSWORD: e2e-password-e2e
+  LLM_PROVIDER: ""
+  LLM_MODEL: ""
+  GUARD_MODEL: ""
+  ANTHROPIC_API_KEY: env-key-0000AAAA
+  ANTHROPIC_BASE_URL: http://stub:9000/anthropic
+  OPENAI_API_KEY: env-key-0000AAAA
+  OPENAI_BASE_URL: http://stub:9000/openai
+  DEEPSEEK_API_KEY: ""
+  DEEPSEEK_BASE_URL: http://stub:9000/deepseek
+  XAI_API_KEY: ""
+  XAI_BASE_URL: http://stub:9000/xai
+  GEMINI_API_KEY: ""
+  GEMINI_BASE_URL: http://stub:9000/google
+  CUSTOM_LLM_NAME: Test server
+  CUSTOM_LLM_API_KEY: ""
+  CUSTOM_LLM_BASE_URL: http://stub:9000/custom
+
+services:
+  web:
+    image: skywatch-web:e2e
+    build:
+      args:
+        NEXT_PUBLIC_API_URL: http://localhost:14000
+    ports: !override ["127.0.0.1:13000:3000"]
+  api:
+    environment: *env
+    ports: !override ["127.0.0.1:14000:4000"]
+  worker:
+    environment: *env
+  stub:
+    image: skywatch-server
+    init: true
+    command: ["node", "/e2e/stub.mjs"]
+    volumes: ["./e2e:/e2e:ro"]
+    ports: ["127.0.0.1:19000:9000"]
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:9000/_log').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+      interval: 2s
+      retries: 30
+  tests:
+    image: skywatch-server
+    profiles: [tests]
+    command: ["node", "/e2e/test.mjs"]
+    environment: # to make things look old
+      DATABASE_URL: postgres://skywatch:e2e@db:5432/skywatch
+      S3_ENDPOINT: http://storage:8333
+      S3_ACCESS_KEY: e2eaccess
+      S3_SECRET_KEY: e2esecret123
+    volumes: ["./e2e:/e2e:ro"]
+    depends_on:
+      stub: { condition: service_healthy }
+      api: { condition: service_started }
+      worker: { condition: service_started }
+      web: { condition: service_started }

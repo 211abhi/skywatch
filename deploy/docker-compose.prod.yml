@@ -1,0 +1,80 @@
+# REFERENCE COPY. The live file is /opt/skywatch/docker-compose.prod.yml and is changed by hand on the server;
+# the pipeline never uploads it.
+x-server: &server
+  image: ghcr.io/211abhi/skywatch-server:${IMAGE_TAG:?set by deploy.sh}
+  restart: unless-stopped
+  init: true
+  env_file: .env.prod
+  environment: &server-env
+    DATABASE_URL: postgres://skywatch:${POSTGRES_PASSWORD:?}@db:5432/skywatch
+    S3_ENDPOINT: http://storage:8333
+    S3_BUCKET: skywatch
+  logging: &logging
+    options: { max-size: 10m, max-file: "3" }
+
+services:
+  web:
+    image: ghcr.io/211abhi/skywatch-web:${IMAGE_TAG:?set by deploy.sh}
+    restart: unless-stopped
+    init: true
+    mem_limit: 512m
+    ports: ["127.0.0.1:3300:3000"]
+    logging: *logging
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+      interval: 10s
+      retries: 6
+
+  api:
+    <<: *server
+    mem_limit: 3g
+    cpus: 2 # object detection would otherwise take every core
+    stop_grace_period: 30s
+    ports: ["127.0.0.1:3301:4000"]
+    depends_on:
+      db: { condition: service_healthy }
+      storage: { condition: service_started }
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4000/health').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+      interval: 10s
+      retries: 9
+
+  worker:
+    <<: *server
+    command: ["node", "dist/worker.js"]
+    mem_limit: 768m
+    depends_on:
+      db: { condition: service_healthy }
+      storage: { condition: service_started }
+
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    mem_limit: 1g
+    logging: *logging
+    environment:
+      POSTGRES_USER: skywatch
+      POSTGRES_DB: skywatch
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+    volumes: ["db:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U skywatch -h 127.0.0.1"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  storage:
+    image: chrislusf/seaweedfs:4.59
+    restart: unless-stopped
+    mem_limit: 1g
+    logging: *logging
+    # Never fills the shared disk: it stops storing pictures when 40 GB are left. Alerts keep working.
+    command: ["server", "-s3", "-volume.minFreeSpace=40GiB", "-volume.max=0", "-master.volumeSizeLimitMB=1024"]
+    environment:
+      AWS_ACCESS_KEY_ID: ${S3_ACCESS_KEY:?}
+      AWS_SECRET_ACCESS_KEY: ${S3_SECRET_KEY:?}
+    volumes: ["storage:/data"]
+
+volumes:
+  db:
+  storage:

@@ -1,0 +1,7 @@
+.env
+node_modules/
+dist/
+.next/
+*.tsbuildinfo
+next-env.d.ts
+*.onnx

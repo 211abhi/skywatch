@@ -1,0 +1,84 @@
+# For running on your own computer. The server uses deploy/docker-compose.prod.yml.
+x-server: &server
+  build: ./server
+  image: skywatch-server
+  restart: unless-stopped
+  init: true
+  environment: &server-env
+    DATABASE_URL: postgres://skywatch:${POSTGRES_PASSWORD:?copy .env.example to .env and fill it in}@db:5432/skywatch
+    S3_ENDPOINT: http://storage:8333
+    S3_BUCKET: skywatch
+    S3_ACCESS_KEY: ${S3_ACCESS_KEY:?set S3_ACCESS_KEY in .env}
+    S3_SECRET_KEY: ${S3_SECRET_KEY:?set S3_SECRET_KEY in .env}
+    APP_SECRET: ${APP_SECRET:?set APP_SECRET in .env}
+    WEB_ORIGIN: ${WEB_ORIGIN:-http://localhost:3000}
+    APP_PASSWORD: ${APP_PASSWORD:-}
+    LLM_PROVIDER: ${LLM_PROVIDER:-}
+    LLM_MODEL: ${LLM_MODEL:-}
+    GUARD_MODEL: ${GUARD_MODEL:-}
+    ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+    OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+    DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+    XAI_API_KEY: ${XAI_API_KEY:-}
+    GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+    CUSTOM_LLM_NAME: ${CUSTOM_LLM_NAME:-}
+    CUSTOM_LLM_BASE_URL: ${CUSTOM_LLM_BASE_URL:-}
+    CUSTOM_LLM_API_KEY: ${CUSTOM_LLM_API_KEY:-}
+    MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-2048}
+
+services:
+  web:
+    build:
+      context: ./web
+      args:
+        NEXT_PUBLIC_API_URL: ${PUBLIC_API_URL:-http://localhost:4000}
+    restart: unless-stopped
+    init: true
+    ports: ["127.0.0.1:3000:3000"]
+    depends_on: [api]
+
+  # Ingest, pipelines, alerts, chat
+  api:
+    <<: *server
+    ports: ["127.0.0.1:4000:4000"]
+    stop_grace_period: 30s
+    depends_on:
+      db: { condition: service_healthy }
+      storage: { condition: service_started }
+
+  # Takes jobs from the queue and asks the LLM for event summaries
+  worker:
+    <<: *server
+    command: ["node", "dist/worker.js"]
+    depends_on:
+      db: { condition: service_healthy }
+      storage: { condition: service_started }
+
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: skywatch
+      POSTGRES_DB: skywatch
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes: ["db:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U skywatch -h 127.0.0.1"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  # S3-compatible storage. Any other S3 works too: change S3_* above.
+  storage:
+    image: chrislusf/seaweedfs:4.59
+    restart: unless-stopped
+    # Stops storing pictures when the disk is nearly full. Small volumes give deleted space back sooner.
+    command: ["server", "-s3", "-volume.minFreeSpace=5GiB", "-volume.max=0", "-master.volumeSizeLimitMB=1024"]
+    environment:
+      AWS_ACCESS_KEY_ID: ${S3_ACCESS_KEY:?set S3_ACCESS_KEY in .env}
+      AWS_SECRET_ACCESS_KEY: ${S3_SECRET_KEY:?set S3_SECRET_KEY in .env}
+    volumes: ["storage:/data"]
+
+volumes:
+  db:
+  storage:
